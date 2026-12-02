@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "nav2_ros_common/tf_manager.hpp"
 #include "angles/angles.h"
 #include "nav2_ros_common/rate.hpp"
-#include "nav2_util/robot_utils.hpp"
 #include "opennav_docking/docking_server.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 #include "tf2/utils.hpp"
@@ -42,7 +42,7 @@ DockingServer::on_configure(const rclcpp_lifecycle::State & state)
   params_ = param_handler_->getParams();
 
   vel_publisher_ = std::make_unique<nav2_util::TwistPublisher>(node, "cmd_vel");
-  tf2_buffer_ = nav2::create_transform_buffer(node);
+  tf_manager_ = nav2::create_transform_manager(node);
 
   // Create odom subscriber for backward blind docking
   odom_sub_ = std::make_unique<nav2_util::OdomSmoother>(node, params_->odom_duration,
@@ -62,14 +62,14 @@ DockingServer::on_configure(const rclcpp_lifecycle::State & state)
     true);
 
   // Create composed utilities
-  controller_ = std::make_unique<Controller>(node, tf2_buffer_, params_->base_frame);
+  controller_ = std::make_unique<Controller>(node, tf_manager_, params_->base_frame);
   navigator_ = std::make_unique<Navigator>(node);
   if (!params_->clear_costmap_service.empty()) {
     clear_costmap_client_ = node->create_client<nav2_msgs::srv::ClearEntireCostmap>(
       params_->clear_costmap_service, true);
   }
   dock_db_ = std::make_unique<DockDatabase>(param_handler_->getMutex());
-  if (!dock_db_->initialize(node, tf2_buffer_)) {
+  if (!dock_db_->initialize(node, tf_manager_)) {
     on_cleanup(state);
     return nav2::CallbackReturn::FAILURE;
   }
@@ -84,7 +84,6 @@ DockingServer::on_activate(const rclcpp_lifecycle::State & /*state*/)
 
   auto node = shared_from_this();
 
-  tf2_listener_ = nav2::create_transform_listener(*tf2_buffer_, this, true);
   dock_db_->activate();
   navigator_->activate();
   controller_->activate();
@@ -112,7 +111,6 @@ DockingServer::on_deactivate(const rclcpp_lifecycle::State & /*state*/)
   navigator_->deactivate();
   vel_publisher_->on_deactivate();
   param_handler_->deactivate();
-  tf2_listener_.reset();
 
   // Destroy bond connection
   destroyBond();
@@ -124,7 +122,7 @@ nav2::CallbackReturn
 DockingServer::on_cleanup(const rclcpp_lifecycle::State & /*state*/)
 {
   RCLCPP_INFO(get_logger(), "Cleaning up %s", get_name());
-  tf2_buffer_.reset();
+  tf_manager_.reset();
   docking_action_server_.reset();
   undocking_action_server_.reset();
   dock_db_.reset();
@@ -293,7 +291,8 @@ void DockingServer::dockRobot()
 
     // Construct initial estimate of where the dock is located in fixed_frame
     auto dock_pose = utils::getDockPoseStamped(dock, rclcpp::Time(0));
-    tf2_buffer_->transform(dock_pose, dock_pose, params_->fixed_frame);
+    dock_pose = utils::transformPoseToFrame(
+      *tf_manager_, dock_pose, params_->fixed_frame, params_->transform_staleness_threshold);
 
     // Get initial detection of dock before proceeding to move
     doInitialPerception(dock, dock_pose);
@@ -516,7 +515,7 @@ void DockingServer::rotateToDock(const geometry_msgs::msg::PoseStamped & dock_po
     }
 
     auto current_vel = std::make_unique<geometry_msgs::msg::TwistStamped>();
-    current_vel->twist.angular.z = odom_sub_->getRawTwist().angular.z;
+    current_vel->twist.angular.z = odom_sub_->getTwist().angular.z;
 
     auto command = std::make_unique<geometry_msgs::msg::TwistStamped>();
     command->header = robot_pose.header;
@@ -561,8 +560,17 @@ bool DockingServer::approachDock(
     }
 
     // Transform target_pose into base_link frame
-    geometry_msgs::msg::PoseStamped target_pose = utils::transformPoseToFrame(
-      *tf2_buffer_, dock_pose, params_->fixed_frame, now(), params_->transform_staleness_threshold);
+    auto target_pose = utils::transformPoseToFrame(
+      *tf_manager_, dock_pose, params_->fixed_frame, params_->transform_staleness_threshold);
+
+    // Transforming the target pose from the fixed frame into the robot's base frame
+    const auto robot_pose = getRobotPoseInFrame(params_->fixed_frame);
+    const auto base_to_fixed_transform = tf_manager_->poseToTransformStamped(
+      robot_pose, params_->base_frame);
+    tf2::doTransform(target_pose, target_pose,
+        tf_manager_->invertTransform(base_to_fixed_transform));
+
+    geometry_msgs::msg::PoseStamped collision_pose(target_pose);
 
     // The control law can get jittery when close to the end when atan2's can explode.
     // Thus, we backward project the controller's target pose a little bit after the
@@ -572,18 +580,13 @@ bool DockingServer::approachDock(
     const double yaw = tf2::getYaw(target_pose.pose.orientation);
     target_pose.pose.position.x += cos(yaw) * backward_projection;
     target_pose.pose.position.y += sin(yaw) * backward_projection;
-    const auto robot_pose = getRobotPoseInFrame(params_->fixed_frame);
-    const auto base_to_fixed_transform = nav2_util::poseToTransformStamped(
-      robot_pose, params_->base_frame);
-    // Transforming the target pose from the fixed frame into the robot's base frame,
-    // using the inverse of the robot pose transform that is also passed to the controller.
-    tf2::doTransform(target_pose, target_pose, nav2_util::invertTransform(base_to_fixed_transform));
 
     // Make sure that the target pose is pointing at the robot when moving backwards
     // This is to ensure that the robot doesn't try to dock from the wrong side
     if (backward) {
       target_pose.pose.orientation = nav2_util::geometry_utils::orientationAroundZAxis(
         tf2::getYaw(target_pose.pose.orientation) + M_PI);
+      collision_pose.pose.orientation = target_pose.pose.orientation;
     }
 
     // Compute and publish controls
@@ -591,7 +594,8 @@ bool DockingServer::approachDock(
     command->header.stamp = now();
     command->header.frame_id = params_->base_frame;
     if (!controller_->computeVelocityCommand(
-        target_pose.pose, command->twist, base_to_fixed_transform, true, backward))
+        target_pose.pose, collision_pose.pose, command->twist, base_to_fixed_transform, true,
+        backward))
     {
       throw opennav_docking_core::FailedToControl("Failed to get control");
     }
@@ -643,8 +647,7 @@ bool DockingServer::resetApproach(
   const geometry_msgs::msg::PoseStamped & staging_pose, bool backward)
 {
   const auto fixed_staging_pose = utils::transformPoseToFrame(
-    *tf2_buffer_, staging_pose, params_->fixed_frame, now(),
-      params_->transform_staleness_threshold);
+    *tf_manager_, staging_pose, params_->fixed_frame, params_->transform_staleness_threshold);
 
   nav2::Rate loop_rate(this, params_->controller_frequency);
   auto start = this->now();
@@ -709,12 +712,12 @@ bool DockingServer::getCommandToPose(
   cmd.linear.x = 0;
   cmd.angular.z = 0;
 
-  geometry_msgs::msg::PoseStamped fixed_pose = utils::transformPoseToFrame(
-    *tf2_buffer_, pose, params_->fixed_frame, now(), params_->transform_staleness_threshold);
+  const auto fixed_pose = utils::transformPoseToFrame(
+    *tf_manager_, pose, params_->fixed_frame, params_->transform_staleness_threshold);
 
   // Determine if we have reached pose yet & stop
   const auto robot_pose = getRobotPoseInFrame(params_->fixed_frame);
-  const auto base_to_fixed_transform = nav2_util::poseToTransformStamped(robot_pose,
+  const auto base_to_fixed_transform = tf_manager_->poseToTransformStamped(robot_pose,
       params_->base_frame);
   const double dist = std::hypot(
     robot_pose.pose.position.x - fixed_pose.pose.position.x,
@@ -727,11 +730,12 @@ bool DockingServer::getCommandToPose(
 
   // Transform target_pose into base_link frame
   geometry_msgs::msg::PoseStamped target_pose = fixed_pose;
-  tf2::doTransform(target_pose, target_pose, nav2_util::invertTransform(base_to_fixed_transform));
+  tf2::doTransform(target_pose, target_pose,
+      tf_manager_->invertTransform(base_to_fixed_transform));
 
   // Compute velocity command
   if (!controller_->computeVelocityCommand(
-      target_pose.pose, cmd, base_to_fixed_transform, is_docking, backward))
+      target_pose.pose, target_pose.pose, cmd, base_to_fixed_transform, is_docking, backward))
   {
     throw opennav_docking_core::FailedToControl("Failed to get control");
   }
@@ -916,15 +920,15 @@ void DockingServer::undockRobot()
 
 geometry_msgs::msg::PoseStamped DockingServer::getRobotPoseInFrame(const std::string & frame)
 {
-  geometry_msgs::msg::PoseStamped robot_pose;
-  if (!nav2_util::getFreshPose(
-      *tf2_buffer_, frame, params_->base_frame, now(),
-      params_->transform_staleness_threshold, robot_pose))
-  {
+  std::string robot_pose_error;
+  const auto robot_pose = tf_manager_->getLatestPose(
+    frame, params_->base_frame, params_->transform_staleness_threshold, &robot_pose_error);
+  if (!robot_pose) {
     throw opennav_docking_core::DockingTFError(
-            "Transform error: failed to get a fresh robot pose in frame " + frame);
+            "Transform error: failed to get a fresh robot pose in frame " + frame + ": " +
+        robot_pose_error);
   }
-  return robot_pose;
+  return *robot_pose;
 }
 
 void DockingServer::publishZeroVelocity()

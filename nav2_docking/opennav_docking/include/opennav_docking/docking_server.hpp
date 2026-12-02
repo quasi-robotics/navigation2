@@ -38,7 +38,7 @@
 #include "opennav_docking/navigator.hpp"
 #include "opennav_docking/parameter_handler.hpp"
 #include "opennav_docking_core/charging_dock.hpp"
-#include "nav2_ros_common/tf2_factories.hpp"
+#include "nav2_ros_common/tf_manager.hpp"
 
 namespace opennav_docking
 {
@@ -261,8 +261,7 @@ protected:
   nav2::ServiceClient<nav2_msgs::srv::ClearEntireCostmap>::SharedPtr clear_costmap_client_;
   std::string curr_dock_type_;
 
-  nav2::TransformBuffer::SharedPtr tf2_buffer_;
-  nav2::TransformListener::SharedPtr tf2_listener_;
+  nav2::TransformManager::SharedPtr tf_manager_;
 };
 
 }  // namespace opennav_docking
