@@ -194,6 +194,63 @@ TEST(SimpleChargingDockTests, DetectionWithoutTimestamp)
   dock.cleanup();
 }
 
+TEST(SimpleChargingDockTests, DetectionReusedUntilNewMeasurement)
+{
+  auto node = std::make_shared<nav2::LifecycleNode>("test_reused_detection");
+  node->declare_parameter("my_dock.use_external_detection_pose", true);
+  node->declare_parameter("my_dock.external_detection_translation_x", 0.0);
+  node->declare_parameter("my_dock.external_detection_rotation_pitch", 0.0);
+  node->declare_parameter("my_dock.external_detection_rotation_roll", 0.0);
+  node->declare_parameter("my_dock.filter_coef", 0.5);
+  auto tf_manager = nav2::create_transform_manager(node);
+  SimpleChargingDockTestable dock;
+  dock.configure(node, "my_dock", tf_manager);
+  dock.activate();
+
+  const auto first_time = node->now() - rclcpp::Duration::from_seconds(0.2);
+  geometry_msgs::msg::TransformStamped transform;
+  transform.header.frame_id = "odom";
+  transform.child_frame_id = "camera";
+  transform.header.stamp = first_time;
+  transform.transform.translation.x = 2.0;
+  transform.transform.rotation.w = 1.0;
+  ASSERT_TRUE(tf_manager->getRawBuffer()->setTransform(transform, "test", false));
+
+  geometry_msgs::msg::PoseStamped detection;
+  detection.header.frame_id = "camera";
+  detection.header.stamp = first_time;
+  detection.pose.position.x = 1.0;
+  detection.pose.orientation.w = 1.0;
+  dock.setDetection(detection);
+  geometry_msgs::msg::PoseStamped pose;
+  pose.header.frame_id = "odom";
+  ASSERT_TRUE(dock.getRefinedPose(pose, ""));
+  EXPECT_NEAR(pose.pose.position.x, 3.0, 1e-6);
+
+  // No new detection and its transform has left the TF buffer: keep the derived dock pose
+  tf_manager->getRawBuffer()->clear();
+  pose = geometry_msgs::msg::PoseStamped();
+  pose.header.frame_id = "odom";
+  ASSERT_TRUE(dock.getRefinedPose(pose, ""));
+  EXPECT_NEAR(pose.pose.position.x, 3.0, 1e-6);
+  EXPECT_EQ(pose.header.stamp, detection.header.stamp);
+
+  // A new detection is transformed and filtered exactly once
+  const auto second_time = node->now();
+  transform.header.stamp = second_time;
+  ASSERT_TRUE(tf_manager->getRawBuffer()->setTransform(transform, "test", false));
+  detection.header.stamp = second_time;
+  detection.pose.position.x = 2.0;
+  dock.setDetection(detection);
+  ASSERT_TRUE(dock.getRefinedPose(pose, ""));
+  EXPECT_NEAR(pose.pose.position.x, 3.5, 1e-6);  // 0.5 * 3.0 + 0.5 * 4.0
+  ASSERT_TRUE(dock.getRefinedPose(pose, ""));
+  EXPECT_NEAR(pose.pose.position.x, 3.5, 1e-6);
+
+  dock.deactivate();
+  dock.cleanup();
+}
+
 TEST(SimpleChargingDockTests, ObjectLifecycle)
 {
   auto node = std::make_shared<nav2::LifecycleNode>("test");

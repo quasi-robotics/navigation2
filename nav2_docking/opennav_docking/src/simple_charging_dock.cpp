@@ -210,6 +210,17 @@ bool SimpleChargingDock::getRefinedPose(geometry_msgs::msg::PoseStamped & pose, 
     return false;
   }
 
+  // No new detection since the last call: keep the dock pose derived from it. Its
+  // detection-time transform may have left the TF buffer (external_detection_timeout can
+  // exceed the buffer length), and filtering the same measurement again would overweight it
+  if (rclcpp::Time(detected.header.stamp).nanoseconds() != 0 &&
+    detected.header.stamp == dock_pose_.header.stamp &&
+    dock_pose_.header.frame_id == pose.header.frame_id)
+  {
+    pose = dock_pose_;
+    return true;
+  }
+
   // Transform detected pose into fixed frame. Note that the argument pose
   // is the output of detection, but also acts as the initial estimate
   // and contains the frame_id of docking
